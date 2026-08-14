@@ -1,0 +1,928 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=2.6cm,top=2.8cm,bottom=2.8cm]{geometry}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{fancyhdr}
+\usepackage{tocloft}
+\usepackage{caption}
+\usepackage{array}
+\usepackage{ragged2e}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{enumitem}
+\usepackage{tabularx}
+\usepackage{longtable}
+\usepackage[hidelinks]{hyperref}
+\usepackage{titlesec}
+\usepackage[protrusion=true,expansion=false]{microtype}
+\usepackage{float}
+\usepackage{placeins}
+\let\oldsubsection\subsection
+\renewcommand{\subsection}{\FloatBarrier\oldsubsection}
+
+\captionsetup[table]{skip=6pt}
+\captionsetup[figure]{skip=8pt}
+\captionsetup{font=small}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small Tuwaiq Academy}
+\fancyhead[R]{\small Scalable Data Science Final Project Report}
+\fancyfoot[C]{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\footrulewidth}{0pt}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.7em}
+\renewcommand{\arraystretch}{1.18}
+
+\titlespacing*{\section}{0pt}{1.6em}{0.7em}
+\titlespacing*{\subsection}{0pt}{1.2em}{0.5em}
+
+\newcolumntype{L}[1]{>{\RaggedRight\arraybackslash}p{#1}}
+
+\begin{document}
+
+%% ---------------- TITLE ----------------
+\begin{titlepage}
+\thispagestyle{empty}
+\centering
+\vspace*{2.2cm}
+
+{\Large\scshape Tuwaiq Academy}\\[0.4em]
+{\large Artificial Intelligence and Data Science Diploma}\\[3.2cm]
+
+{\Huge\bfseries Fraud Detection in Bank\\[0.35em] Account Opening Applications}\\[1.2em]
+{\Large A GPU-Accelerated Machine Learning Study}\\[0.4em]
+{\large with the RAPIDS Ecosystem}\\[3.2cm]
+
+{\large Final Project Report}\\[2.4cm]
+
+\begin{tabular}{@{}r@{\hspace{1.2em}}l@{}}
+\textbf{Student Name:} & Abdulrahman Saud Almuharb \\
+\textbf{Instructor:} & Banan Alnemri \\
+\textbf{Assistant Instructor:} & Badr Aljubairi \\
+\textbf{Course:} & Scalable Data Science \\
+\textbf{Submission Date:} & 13 / 08 / 2026 \\
+\end{tabular}
+
+\vfill
+\end{titlepage}
+
+%% ---------------- CONTENTS ----------------
+\newpage
+\tableofcontents
+\newpage
+
+%% ---------------- 1 ----------------
+\section{Abstract}
+
+A bank cannot review every application it receives, and fraud accounts for barely one percent of
+them. This project asks a narrower and more useful question than ``is this fraud'': given that a
+review team can examine only a fixed share of applications, which share should it be?
+
+The study uses the Bank Account Fraud suite published at NeurIPS 2022 --- six files of one million
+rows each, merged on the GPU into six million rows in 1.93 seconds. The first obstacle was that a
+quarter of the dataset was not missing at all --- it was encoded. Negative numbers in six columns
+meant \emph{no data recorded}, not a quantity, and 74 percent of two informative columns carried
+them. Rather than dropping the columns or quietly imputing them, both remedies were applied together:
+median imputation plus a binary flag recording that the value had been absent. That single decision raised the
+linear baseline by eleven percent, and the reason turned out to be the central finding of the
+project.
+
+Five classifiers were then trained on one fixed temporal split --- gradient boosting against a
+linear, a probabilistic and a bagged-tree comparator. The tuned XGBoost model reaches a PR-AUC of
+0.1648 against 0.0124 for random ranking, a thirteen-fold improvement, and reviewing the riskiest
+five percent of applications recovers 49.1 percent of all fraud. Every number reported here is
+measured on months the models never saw.
+
+The performance side is measured rather than asserted. Loading six million rows is 10.8 times
+faster on the GPU than on the CPU, and Random Forest training is 41.2 times faster. GPU
+utilisation was sampled live during training and averaged 96.3 percent, confirming that the
+speedup reflects saturated hardware rather than a favourable benchmark.
+
+%% ---------------- 2 ----------------
+\section{Introduction}
+
+Opening a bank account online takes minutes and requires no physical presence. That convenience
+is also the attack surface. A synthetic identity --- a profile assembled to look creditworthy
+rather than to describe a real person --- can be submitted at scale, and the losses only surface
+later, when the credit facility is drawn down and never repaid.
+
+The defence is not a perfect classifier. No model separates one percent of adversarial cases
+cleanly from ninety-nine percent of ordinary ones, and any project that claims otherwise is
+usually measuring itself wrongly. The defence is triage: order the queue so that the finite hours
+a human review team has are spent where fraud actually concentrates.
+
+This report covers both halves of that problem. The first half is data science --- what the data
+actually contains, what separates a fraudulent application from a legitimate one, and how well
+five different algorithms can learn it. The second half is scale: whether a pipeline over millions
+of rows is something that runs overnight or something that runs while you watch, and what the GPU
+is actually doing while it runs.
+
+%% ---------------- 3 ----------------
+\section{Problem Statement}
+
+\subsection{Background and Context}
+
+Application fraud is rare, adversarial and expensive. Rare, because the positive class is close to
+one percent. Adversarial, because unlike most prediction targets the subject is actively trying to
+look like the negative class. Expensive, because a single approved synthetic identity can draw a
+credit limit that hundreds of legitimate customers' fees would be needed to offset.
+
+These three properties break the usual habits. Accuracy becomes meaningless. A model that improves
+on the majority class improves nothing. And the features that would obviously matter --- income,
+credit score, requested limit --- turn out to point the wrong way, for reasons Section~\ref{sec:profile}
+sets out.
+
+\subsection{Why the Problem Matters}
+
+A review team is a fixed cost. Whether they examine the right applications or a random sample of
+them is entirely a modelling question, and the difference is measurable: random screening of five
+percent of applications finds five percent of the fraud, while a ranked queue over the same five
+percent finds close to half of it. That is a tenfold return on the same headcount.
+
+\subsection{Problem Definition}
+
+{\small
+\begin{longtable}{@{}lL{11cm}@{}}
+\caption{The machine learning task}\\
+\toprule
+\textbf{Item} & \textbf{Definition} \\
+\midrule
+Input & 35 columns per application: applicant profile, stability history, velocity counters,
+device and session signals, plus 6 binary flags recording where a value was absent. \\
+Target & \texttt{fraud\_bool} --- whether the application was later confirmed fraudulent. \\
+Task & Supervised binary classification on heavily imbalanced data (1.10\% positive). \\
+Output & A risk score per application, and a decision boundary derived from review capacity
+rather than from a fixed probability threshold. \\
+\bottomrule
+\end{longtable}}
+
+%% ---------------- 4 ----------------
+\section{Objectives}
+
+\begin{enumerate}[leftmargin=1.4em,itemsep=0.35em]
+\item Load, clean and engineer a six-million-row dataset entirely with RAPIDS cuDF, and measure
+      every step rather than estimating it.
+\item Train and compare five classifiers from three algorithmic families on one identical
+      temporal split, using metrics appropriate to a one percent positive rate.
+\item Recover the information hidden in encoded missing values instead of discarding the columns
+      that carry it.
+\item Quantify GPU acceleration against a CPU baseline on identical work, and sample GPU
+      utilisation live during training rather than after it.
+\item Analyse the relationship between model complexity, accuracy, training cost and inference
+      cost --- four quantities that are routinely assumed to move together and do not.
+\item Convert the model output into an operating decision that a review team of a given size
+      could actually act on.
+\end{enumerate}
+
+%% ---------------- 5 ----------------
+\section{Data}
+
+\subsection{Data Source}
+
+{\small
+\begin{longtable}{@{}lL{11cm}@{}}
+\caption{Dataset provenance}\\
+\toprule
+Source & Bank Account Fraud (BAF) suite, NeurIPS 2022, Feedzai Research \\
+URL & \url{https://www.kaggle.com/datasets/sgpjesus/bank-account-fraud-dataset-neurips-2022} \\
+Structure & Six CSV files of 1,000,000 rows each \\
+Raw size & 6,000,000 rows, approximately 1.3 GB uncompressed \\
+Nature & CTGAN-generated from a present-day European bank dataset, after anonymisation,
+feature encoding and differential-privacy noise addition \\
+Licence & CC BY-NC-ND 4.0 --- academic and non-commercial use \\
+\bottomrule
+\end{longtable}}
+
+Three provenance facts are stated plainly, because each one bounds what the results can claim.
+
+The data is a realistic simulation, not raw customer records. The six files are six \emph{variants}
+of one base dataset, each carrying a different deliberately controlled bias type --- so six million
+rows are not six million independent applications, and a \texttt{variant} column was added to
+preserve the origin of every row. And the licence permits exactly the academic use made here.
+
+\subsection{Dataset Description}
+
+{\small
+\begin{longtable}{@{}lL{10cm}@{}}
+\caption{Feature families after cleaning}\\
+\toprule
+\textbf{Family} & \textbf{Columns} \\
+\midrule
+Applicant profile & \texttt{customer\_age}, \texttt{income}, \texttt{employment\_status},
+\texttt{housing\_status}, \texttt{credit\_risk\_score}, \texttt{proposed\_credit\_limit} \\
+Stability history & \texttt{current\_address\_months\_count},
+\texttt{prev\_address\_months\_count}, \texttt{bank\_months\_count}, \texttt{has\_other\_cards} \\
+Velocity counters & \texttt{velocity\_6h}, \texttt{velocity\_24h}, \texttt{velocity\_4w},
+\texttt{zip\_count\_4w}, \texttt{bank\_branch\_count\_8w},
+\texttt{date\_of\_birth\_distinct\_emails\_4w} \\
+Device and session & \texttt{device\_os}, \texttt{session\_length\_in\_minutes},
+\texttt{email\_is\_free}, \texttt{name\_email\_similarity}, \texttt{phone\_home\_valid},
+\texttt{phone\_mobile\_valid}, \texttt{keep\_alive\_session}, \texttt{foreign\_request} \\
+Absence flags & Six \texttt{*\_missing} columns marking a value that was encoded as absent
+rather than recorded \\
+Split key & \texttt{month} --- eight consecutive months, 0 to 7, with no stated year \\
+Target & \texttt{fraud\_bool} --- 1.10\% positive \\
+\bottomrule
+\end{longtable}}
+
+The velocity family deserves a note, because it is the only family that describes behaviour rather
+than identity. A genuine applicant opens an account every few years. An automated attack produces
+dozens of applications from one postcode, one branch or one date of birth inside a single window,
+and those counters are what make the pattern visible at all.
+
+\subsection{Data Preprocessing}
+
+Four columns were removed, and the reasons fall into two distinct categories that a null report
+would not distinguish.
+
+\begin{table}[H]
+\centering\small
+\caption{Removed columns}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Column} & \textbf{Problem} & \textbf{Evidence} \\
+\midrule
+\texttt{x1}, \texttt{x2} & Incompleteness & Present in 2 of 6 files; 4M nulls after the merge \\
+\texttt{device\_fraud\_count} & Zero variance & Value is 0 in all 6,000,000 rows \\
+\texttt{source} & Near-zero variance & One value covers 99.25\% of rows \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+An incomplete column has information that happens to be unavailable; a constant column has none at
+all, and no volume of additional data would change that. The distinction matters because the first
+is a loss and the second is not.
+
+\subsubsection*{The encoded missing values}
+
+This was the most consequential decision in the project.
+
+In this dataset a negative number is an encoding, not a quantity. Months at a previous address
+cannot be $-1$. Three courses of action were available, and each discards something:
+
+\begin{itemize}[leftmargin=1.4em,itemsep=0.3em]
+\item Leave the negatives --- the model reads them as negative durations, which is simply wrong.
+\item Drop the affected columns --- discards roughly three quarters of two informative features.
+\item Impute with a central value --- keeps the column but erases the fact that it was absent.
+\end{itemize}
+
+The second and third were applied together. Each negative was replaced by the median of the valid
+values only, and a separate binary flag column recorded that the value had been missing. The
+imputation makes the column arithmetically usable; the flag preserves what the imputation would
+otherwise destroy.
+
+\begin{table}[H]
+\centering\small
+\caption{Share of rows carrying an encoded missing value}
+\begin{tabular}{@{}lr@{}}
+\toprule
+\textbf{Column} & \textbf{Missing} \\
+\midrule
+\texttt{intended\_balcon\_amount} & 74.8\% \\
+\texttt{prev\_address\_months\_count} & 74.4\% \\
+\texttt{bank\_months\_count} & 24.9\% \\
+\texttt{current\_address\_months\_count} & 0.4\% \\
+\texttt{session\_length\_in\_minutes} & 0.2\% \\
+\texttt{device\_distinct\_emails\_8w} & 0.0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The choice is validated by measurement rather than by argument. Adding the six flag columns raised
+the linear baseline from 0.8477 to 0.8585 ROC-AUC and from 0.1124 to 0.1248 PR-AUC --- an eleven
+percent gain at effectively zero computational cost. Section~\ref{sec:profile} explains why absence
+carries that much signal.
+
+Five categorical columns were then label-encoded. Ordinal encoding implies an ordering that does
+not exist between categories, which is a real limitation for linear models; it is acceptable here
+because the two strongest models are tree-based and split on thresholds rather than distances.
+
+Type downcasting from 64-bit to 32-bit at read time reduced the in-memory footprint from roughly
+1.5 GB to 0.88 GB. This was not a discretionary optimisation --- the first attempt without it
+exhausted GPU memory and terminated the session.
+
+\subsection{Exploratory Data Analysis}
+\label{sec:profile}
+
+\begin{table}[H]
+\centering\small
+\caption{Mean feature values by class, on the modelling sample}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Feature} & \textbf{Legitimate} & \textbf{Fraud} & \textbf{Difference} \\
+\midrule
+\texttt{proposed\_credit\_limit} & 535.52 & 870.55 & $+62.6\%$ \\
+\texttt{has\_other\_cards} & 0.240 & 0.090 & $-62.4\%$ \\
+\texttt{phone\_home\_valid} & 0.466 & 0.272 & $-41.7\%$ \\
+\texttt{credit\_risk\_score} & 135.37 & 183.59 & $+35.6\%$ \\
+\texttt{prev\_address\_missing} & 0.742 & 0.921 & $+24.2\%$ \\
+\texttt{income} & 0.571 & 0.691 & $+21.0\%$ \\
+\texttt{name\_email\_similarity} & 0.491 & 0.401 & $-18.4\%$ \\
+\texttt{customer\_age} & 38.45 & 43.92 & $+14.2\%$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/fig6_profile.png}
+\caption{Relative difference in mean feature values between fraudulent and legitimate
+applications. Every conventional creditworthiness signal points the wrong way.}
+\end{figure}
+
+\subsubsection*{The fraudster looks like the better customer}
+
+On every conventional measure of creditworthiness the fraudulent applicant is the stronger one. The
+credit risk score is 35.6 percent higher. Income is 21.0 percent higher. The applicant is older,
+and asks for a credit limit 62.6 percent larger.
+
+Read alone, that table would suggest the bank should be lending to these people.
+
+\subsubsection*{What separates them is the absence of a past}
+
+The separating signal is not weakness of the financial profile but the systematic absence of
+verifiable history. No previous address is on record in 92.1 percent of fraud cases against 74.2
+percent of legitimate ones. Only nine percent hold another card with the bank, against
+twenty-four percent. The home telephone number validates in 27.2 percent of cases against 46.6
+percent. The email address bears measurably less resemblance to the stated name.
+
+The coherent reading is that fraud here takes the form of a constructed synthetic identity: a
+financial profile deliberately optimised to clear eligibility thresholds, attached to a person who
+has no history because the person does not exist.
+
+\textbf{This is the result that justifies the preprocessing decision.} The absence of data is not
+a nuisance to be imputed away in this problem --- it is the strongest single signal available, and
+the six flag columns exist to make it visible to the model.
+
+\subsection{Train / Test Split}
+
+{\small
+\begin{longtable}{@{}lL{10.5cm}@{}}
+\caption{Split configuration}\\
+\toprule
+Basis & Temporal. Months 0--5 train, months 6--7 test \\
+Sizes & 776,318 training rows / 223,682 test rows \\
+Positive rate & 1.06\% in training, 1.24\% in test \\
+Shared & The identical split is reused by all five models \\
+Tuning & Months 0--3 fit, months 4--5 validate --- carved out of training only \\
+Why & The test months are touched once, at the end. Nothing is selected by looking at them. \\
+\bottomrule
+\end{longtable}}
+
+A random split was rejected deliberately. Shuffling places rows from later months into training,
+which lets the model learn from the future and be scored on the past. The resulting number is
+higher and means nothing.
+
+The cost of doing it correctly is visible: the positive rate differs between the two halves, 1.06
+against 1.24 percent. That gap is a deliberate distribution shift built into the dataset, and a
+temporal split confronts it rather than averaging it away.
+
+Scaling parameters were fitted on training data alone, since computing statistics from the test
+set is leakage of exactly the same kind.
+
+Modelling was performed on a stratified sample of 1,000,000 rows drawn from the six million, with
+each class sampled separately so the 1.10 percent positive rate is preserved exactly. Loading,
+cleaning, imputation statistics and the read benchmark all used the full six million rows.
+
+%% ---------------- 6 ----------------
+\section{Methodology and Training}
+
+\subsection{Models Considered}
+
+{\small
+\begin{longtable}{@{}lL{10.2cm}@{}}
+\caption{Models and the reason each was included}\\
+\toprule
+\textbf{Model} & \textbf{Reason for inclusion} \\
+\midrule
+Logistic Regression & The honest floor. One fixed weight per feature, so it cannot express a
+context-dependent rule. If boosting cannot beat it, boosting is not worth its cost. \\
+Gaussian Naive Bayes & Assumes feature independence, which is false here --- income correlates
+with credit score. Included to measure what a wrong assumption costs. \\
+Random Forest & One hundred independent trees combined by vote. Tests whether the gain comes from
+tree ensembles in general. \\
+XGBoost & Three hundred sequential trees, each correcting its predecessor. The standard choice for
+tabular fraud detection. \\
+XGBoost tuned & The same algorithm after a constrained search, to test whether the default
+configuration was leaving accuracy on the table. \\
+\bottomrule
+\end{longtable}}
+
+$k$-Nearest Neighbours and Support Vector Machines were considered and rejected. Both scale
+super-linearly with row count and would not have completed at this volume in usable time.
+
+\subsection{Training Setup}
+
+{\small
+\begin{longtable}{@{}lL{10.5cm}@{}}
+\caption{Experimental setup}\\
+\toprule
+Language & Python \\
+Libraries & RAPIDS cuDF and cuML, XGBoost (GPU), scikit-learn, CuPy \\
+Hardware & NVIDIA Tesla T4, 15,360 MiB \\
+Objective & Log loss on the binary target \\
+Measurement & Wall-clock time per step; GPU utilisation and memory polled every 500 ms by a
+background thread during training \\
+\bottomrule
+\end{longtable}}
+
+Utilisation is sampled \emph{during} training rather than after it. An initial attempt queried the
+device once training had returned and read zero percent --- by that point the work was already
+over. For a load lasting a few seconds, live sampling is the only method that measures anything.
+
+\subsection{Hyperparameter Tuning}
+
+The search was run on a validation split carved out of the training months, never on the test set.
+Six configurations of depth and learning rate were evaluated, and only the winner was retrained on
+the full training set and scored once on the held-out months.
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=0.88\textwidth]{figures/fig7_tuning.png}
+\caption{Validation PR-AUC across the six searched configurations. The relationship with depth is
+monotonic and negative.}
+\end{figure}
+
+\begin{table}[H]
+\centering\small
+\caption{Search results, ordered by validation PR-AUC}
+\begin{tabular}{@{}rrr@{}}
+\toprule
+\textbf{max\_depth} & \textbf{learning\_rate} & \textbf{Validation PR-AUC} \\
+\midrule
+4 & 0.05 & \textbf{0.1779} \\
+6 & 0.05 & 0.1741 \\
+4 & 0.10 & 0.1713 \\
+6 & 0.10 & 0.1609 \\
+8 & 0.05 & 0.1588 \\
+10 & 0.10 & 0.1352 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The winning configuration is the shallowest and slowest-learning one tested, and the ordering is
+almost perfectly monotonic in depth. This is the expected outcome for a rare-event problem: with
+roughly 8,200 positive rows in training, a deep tree has enough capacity to isolate individual
+fraud cases rather than generalise the pattern behind them. Depth 10 loses 24 percent of the
+validation score relative to depth 4.
+
+The practical consequence is unusual and worth stating: the tuned model is simultaneously more
+accurate and cheaper, because fewer levels means less work per tree.
+
+%% ---------------- 7 ----------------
+\section{Evaluation and Results}
+
+\subsection{Evaluation Metrics}
+
+{\small
+\begin{longtable}{@{}lL{10.5cm}@{}}
+\caption{Evaluation metrics}\\
+\toprule
+\textbf{Metric} & \textbf{Purpose} \\
+\midrule
+PR-AUC & Primary. Measures behaviour on the rare class alone. A random ranking scores 0.0124,
+the test positive rate. \\
+ROC-AUC & Secondary. Computed across the whole ranking, so it is dominated by the negative class. \\
+Recall @ capacity & Share of fraud caught when the top $n\%$ of the ranking is reviewed. \\
+Precision @ capacity & Share of reviewed applications that are genuinely fraudulent. \\
+Train / predict time & Reported separately, because they are separate costs. \\
+\bottomrule
+\end{longtable}}
+
+Accuracy is deliberately excluded as a headline metric. A model labelling every application
+legitimate scores 98.76 percent accuracy while detecting nothing whatsoever. Reporting it would be
+technically true and substantively dishonest.
+
+\subsection{Results}
+
+\begin{table}[H]
+\centering\small
+\caption{Performance on the held-out months. All five models share one identical split.}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Model} & \textbf{ROC-AUC} & \textbf{PR-AUC} & \textbf{Train (s)} & \textbf{Predict (s)} \\
+\midrule
+XGBoost tuned & \textbf{0.8855} & \textbf{0.1648} & 2.12 & 0.013 \\
+XGBoost & 0.8681 & 0.1403 & 3.34 & 0.019 \\
+Random Forest & 0.8600 & 0.1300 & 4.45 & 0.109 \\
+Logistic Regression & 0.8611 & 0.1269 & 2.57 & 0.002 \\
+Gaussian Naive Bayes & 0.8067 & 0.0511 & 3.00 & 0.039 \\
+\midrule
+\textit{Random baseline} & \textit{0.5000} & \textit{0.0124} & --- & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=\textwidth]{figures/fig1_models.png}
+\caption{Model comparison on both metrics. The dashed line marks random performance on PR-AUC.}
+\end{figure}
+
+\subsubsection*{What the numbers say}
+
+\textbf{Boosting wins, and tuning wins again.} The tuned model reaches 0.1648 PR-AUC, thirteen
+times the random baseline and 17.5 percent above the untuned configuration.
+
+\textbf{The independence assumption is expensive.} Naive Bayes reaches 0.0511 PR-AUC --- roughly
+forty percent of what a purely linear model achieves on the same features. The gap is not a
+property of the algorithm's simplicity but of one specific false assumption, and it is the largest
+single gap in the table.
+
+\textbf{The two metrics disagree, and the disagreement is instructive.} Logistic Regression scores
+marginally \emph{higher} than Random Forest on ROC-AUC (0.8611 against 0.8600) and \emph{lower} on
+PR-AUC (0.1269 against 0.1300). ROC-AUC is computed across the entire ranking and is therefore
+dominated by the 98.8 percent of applications that are legitimate. PR-AUC concentrates on the top
+of the ranking --- which is the only region an operational system ever acts on. Where the two
+conflict on imbalanced data, PR-AUC is the one that describes deployed behaviour.
+
+\textbf{The absolute values are low, and that is honest.} A PR-AUC of 0.1648 sounds poor read out
+of context. It is consistent with published results on this dataset, because the task is
+intrinsically hard: the positive class is rare, and unlike most prediction problems the subject is
+deliberately constructing an appearance of normality.
+
+\subsection{Error Analysis}
+
+The confusion matrix below is taken at the five percent review threshold, the operating point
+Section~\ref{sec:decision} argues for.
+
+\begin{table}[H]
+\centering\small
+\caption{Confusion matrix at the 5\% review threshold (cut-off 0.0488)}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+& \textbf{Predicted: Not Fraud} & \textbf{Predicted: Suspected} \\
+\midrule
+\textbf{Actual: Not Fraud} & 211,087 & 9,824 \\
+\textbf{Actual: Fraud} & 1,410 & 1,361 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Two error types, with asymmetric costs. The 9,824 false positives are legitimate customers whose
+applications are delayed by a manual check --- an inconvenience and a staffing cost. The 1,410
+false negatives are approved synthetic identities, and each one carries the full drawn value of the
+credit facility. The second error is the expensive one, which is the whole argument for accepting a
+precision of 12.2 percent at this threshold.
+
+{\small
+\begin{longtable}{@{}lL{10.2cm}@{}}
+\caption{Where the model struggles}\\
+\toprule
+\textbf{Case} & \textbf{Why} \\
+\midrule
+Distribution shift & The positive rate rises from 1.06\% in training to 1.24\% in test. The model
+is calibrated on a market that has already moved by the time it is scored. \\
+Extreme imbalance & Roughly 8,200 positive rows in training against 768,000 negative. Every
+positive example carries disproportionate weight, which is why deeper trees memorised rather than
+generalised. \\
+Near-constant columns & \texttt{device\_distinct\_emails\_8w} is missing in 0.0\% of rows and
+\texttt{source} in 99.25\% one value. Such columns cost memory and contribute nothing. \\
+Optimised profiles & The fraudulent applicant is constructed to clear the same thresholds a bank
+uses. Any feature the bank scores on is a feature the adversary has already optimised against. \\
+\bottomrule
+\end{longtable}}
+
+The third and fourth rows are the interesting ones, because they are properties of the problem
+rather than the algorithm. No amount of tuning addresses an adversary optimising against the same
+signal the model relies on.
+
+%% ---------------- 8 ----------------
+\section{From Score to Decision}
+\label{sec:decision}
+
+The model produces a probability, not a verdict. Converting it into an action requires a threshold,
+and the threshold is a business parameter rather than a technical one.
+
+The conventional 0.5 cut-off is unusable here. At a 1.1 percent base rate predicted probabilities
+almost never reach it, and a classifier built on it flags nothing at all. The threshold used here
+is derived from review capacity instead: the question is not \emph{is this fraud} but \emph{given
+that we can examine $n$ percent of applications, which $n$ percent should they be}.
+
+\begin{table}[H]
+\centering\small
+\caption{The operating-point trade-off on the held-out months}
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+\textbf{Review capacity} & \textbf{Flagged} & \textbf{Fraud caught} & \textbf{Recall} &
+\textbf{Precision} \\
+\midrule
+10\% & 22,369 & 1,803 & 65.1\% & 8.1\% \\
+5\% & 11,185 & 1,361 & 49.1\% & 12.2\% \\
+2\% & 4,474 & 851 & 30.7\% & 19.0\% \\
+1\% & 2,237 & 569 & 20.5\% & 25.4\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/fig5_threshold.png}
+\caption{Review capacity against fraud detected. Narrowing the queue raises precision and lowers
+recall; there is no correct answer in the abstract.}
+\end{figure}
+
+Reviewing the riskiest five percent of applications recovers 49.1 percent of all fraud. One
+twentieth of the effort required to examine everything recovers close to half the fraud, and that
+is the practical value of the model stated without embellishment.
+
+The table also quantifies the trade-off rather than describing it. Tightening the queue from ten
+percent to one percent raises precision from 8.1 to 25.4 percent and drops recall from 65.1 to 20.5
+percent. Selecting the operating point requires the ratio between the cost of a missed fraud and
+the cost of investigating a legitimate customer --- a business input the model cannot supply and
+should not pretend to.
+
+%% ---------------- 9 ----------------
+\section{GPU Performance Analysis}
+
+\subsection{CPU against GPU}
+
+\begin{table}[H]
+\centering\small
+\caption{Identical work on both processors}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Operation} & \textbf{CPU} & \textbf{GPU} & \textbf{Speedup} \\
+\midrule
+Read and merge 6 CSV files (6M rows) & 20.93 s & 1.93 s & 10.8$\times$ \\
+Random Forest training (776,318 rows) & 180.11 s & 4.37 s & 41.2$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=0.82\textwidth]{figures/fig3_cpugpu.png}
+\caption{CPU and GPU execution time on identical work, logarithmic scale.}
+\end{figure}
+
+\textbf{Measurement method.} CPU read time was measured on one file with pandas and multiplied by
+six. CPU training time was measured on 200,000 rows with scikit-learn across all available cores
+(46.4 s) and extrapolated linearly to the full training set. Both are stated as estimates rather
+than end-to-end measurements.
+
+The extrapolation errs in the direction that weakens the claim made here. Decision-tree construction cost
+grows faster than linearly with row count, so the true CPU time would exceed 180 seconds and the
+real speedup would be larger than 41.2$\times$, not smaller.
+
+The speedup is four times greater for training than for loading, which is the expected pattern
+rather than a surprise. File reading is partly bound by disk and by CSV parsing, work a GPU cannot
+absorb. Tree construction is arithmetic over many independent candidate splits, which is precisely
+the shape of problem the hardware exists for.
+
+\subsection{Execution Time Across the Pipeline}
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=0.88\textwidth]{figures/fig4_steps.png}
+\caption{GPU execution time for every step of the pipeline.}
+\end{figure}
+
+\begin{table}[H]
+\centering\small
+\caption{GPU time per step}
+\begin{tabular}{@{}lr@{}}
+\toprule
+\textbf{Step} & \textbf{Seconds} \\
+\midrule
+Read and merge (6M rows) & 1.93 \\
+Cleaning, imputation and encoding & 0.68 \\
+Logistic Regression training & 2.57 \\
+Gaussian Naive Bayes training & 3.00 \\
+Random Forest training & 4.37 \\
+XGBoost training & 3.34 \\
+XGBoost tuned training & 2.12 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Data handling has ceased to be the bottleneck. Reading six million rows and cleaning them takes
+2.61 seconds combined --- less than training any single model. On a CPU pipeline those two steps
+would dominate the wall clock; here they have effectively disappeared, and the entire end-to-end
+pipeline including five models completes in under twenty seconds.
+
+\subsection{Utilisation and Memory}
+
+\begin{table}[H]
+\centering\small
+\caption{GPU resource usage, sampled every 500 ms during Random Forest training}
+\begin{tabular}{@{}lr@{}}
+\toprule
+\textbf{Metric} & \textbf{Value} \\
+\midrule
+Peak utilisation & 99\% \\
+Mean utilisation during training & 96.3\% \\
+Peak memory & 5,185 MiB \\
+Available memory (Tesla T4) & 15,360 MiB \\
+Memory headroom & 66\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A mean of 96.3 percent with a 99 percent peak confirms that the workload genuinely saturates the
+device. This matters for interpreting the speedup figures above: the GPU is the binding constraint
+during training rather than data transfer or host-side Python, so the measured advantage reflects
+hardware doing real work rather than an artefact of how the benchmark was constructed.
+
+Memory tells the opposite story. Peak usage reached 5,185 MiB of 15,360 available, leaving roughly
+two thirds of the device unused. Compute was saturated while memory was not --- which means the
+scaling limit of this pipeline was never reached, and the same code would accommodate a
+substantially larger dataset before memory became the constraint.
+
+\subsection{Complexity against Resource Consumption}
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/fig2_times.png}
+\caption{Training cost and prediction cost, measured separately for each model.}
+\end{figure}
+
+Three findings emerge, and none of them follows from nominal model complexity.
+
+\textbf{Tree count is a poor proxy for cost.} XGBoost builds three hundred trees to Random Forest's
+one hundred, yet trains faster (3.34 against 4.45 seconds) and predicts more than five times faster
+(0.019 against 0.109 seconds). Its trees are shallow and its histogram-based split finding maps
+cleanly onto GPU parallelism, whereas Random Forest grows deeper trees whose traversal at
+prediction time is comparatively expensive.
+
+\textbf{Training speed does not predict inference speed.} Naive Bayes trains in 3.00 seconds but
+predicts in 0.039 seconds --- twenty times slower than Logistic Regression, which scores 223,682
+rows in 0.002 seconds, roughly 112 million rows per second, because inference reduces to a single
+matrix multiplication. Any deployment decision must weigh the two separately: a model is trained
+occasionally and queried constantly.
+
+\textbf{Random Forest is dominated on this problem.} It is the slowest to train, the slowest to
+predict, and not the most accurate. Its value in this study is comparative rather than operational:
+it establishes that the gain from XGBoost comes from sequential boosting specifically, not from
+tree ensembles in general.
+
+Set against the accuracy results, the conclusion is that \textbf{no meaningful
+accuracy-against-resources trade-off exists here.} The most accurate model is also among the
+cheapest to train and the second cheapest to query. Where a trade-off does appear it is between
+engineering effort and accuracy --- the six flag columns produced an eleven percent gain for
+essentially zero compute, a better return than any model substitution measured in this study.
+
+%% ---------------- 10 ----------------
+\section{Challenges}
+
+\subsection{The nulls were not nulls}
+
+\textbf{What happened.} Six columns carried negative values, two of them in roughly three quarters
+of all rows. Treated as quantities they are nonsense; treated as nulls they are a catastrophic loss
+of data.
+
+\textbf{What was tried.} Dropping the columns, which discards the two most informative stability
+features. Then median imputation alone, which keeps the columns but erases the pattern.
+
+\textbf{What was chosen.} Both, in combination --- impute the value, flag the absence.
+
+\textbf{Outcome.} An eleven percent gain on the baseline, and the finding that absence is the
+dominant fraud signal in this dataset.
+
+\subsection{The merge exhausted GPU memory}
+
+\textbf{What happened.} Concatenating six million rows terminated the session. During the
+concatenation two copies of the data exist simultaneously.
+
+\textbf{What was tried.} Reducing the number of files, which would have failed the scale requirement.
+
+\textbf{What was chosen.} Downcasting every numeric column to 32-bit at read time, and releasing each
+intermediate table inside the loop.
+
+\textbf{Outcome.} Peak memory fell roughly forty percent, from about 1.5 GB to 0.88 GB.
+
+\subsection{A silently reversed result}
+
+\textbf{What happened.} The fraud-versus-legitimate comparison came out with its two columns
+swapped. cuDF does not sort \texttt{groupby} keys automatically the way pandas does.
+
+\textbf{Why it was dangerous.} The reversed table was entirely plausible. It read as ``fraudsters
+have weaker financial profiles'', which is what one expects, and nothing about the output looked
+wrong.
+
+\textbf{What was chosen.} Verifying arithmetically that the weighted mean of the two class means
+reproduced the overall column mean. It did not. Fixed with an explicit \texttt{sort\_index}.
+
+\textbf{Outcome.} The corrected table is the central finding of Section~\ref{sec:profile}. Without
+that check the report would have argued the opposite conclusion with equal confidence.
+
+\subsection{A preprocessing step that was not idempotent}
+
+\textbf{What happened.} Running the cleaning cell twice rebuilt all six flag columns as zeros,
+because no negative values remain after the first pass. The features responsible for the eleven
+percent gain were silently removed.
+
+\textbf{How it was caught.} The baseline score reverted to its exact pre-flag value of 0.8477.
+
+\textbf{What was chosen.} Re-running the pipeline from the merge step in one clean sequence, and
+treating exact reversion to a previous score as a signal worth investigating rather than a
+coincidence.
+
+%% ---------------- 11 ----------------
+\section{Future Work}
+
+\begin{enumerate}[leftmargin=1.4em,itemsep=0.4em]
+\item \textbf{Fairness analysis across the protected attributes.} The dataset carries age band,
+employment status and income, and was designed with controlled bias. Measuring recall and flag rate
+disparity across these groups is the single most important addition, and no model touching credit
+decisions should be deployed without it.
+\item \textbf{Exploit the variant column.} Comparing model behaviour across the six bias types is
+an analytical angle this dataset's structure uniquely enables and which this study did not use.
+\item \textbf{Cost-sensitive learning.} Thresholding was the only imbalance treatment applied.
+Testing \texttt{scale\_pos\_weight} and resampling, measured on PR-AUC specifically, would
+establish whether the gain from reweighting is real or an artefact of metric choice.
+\item \textbf{Scale to the full six million rows and beyond.} Memory headroom on the T4 was never
+exhausted, so the scaling limit of the pipeline remains unknown.
+\item \textbf{Monitor for drift.} The temporal split revealed a genuine distribution shift between
+months. A deployed model should be retrained on a schedule and monitored for score drift rather
+than treated as static.
+\end{enumerate}
+
+%% ---------------- 12 ----------------
+\section{Discussion}
+
+\subsection{Interpretation of Results}
+
+All six objectives were met. The pipeline runs entirely on cuDF and is measured rather than
+estimated at every step. Five models were compared on one identical temporal split with metrics
+appropriate to the imbalance. The encoded missing values were recovered rather than discarded. GPU
+acceleration was quantified against a CPU baseline, and utilisation was sampled live. The
+relationship between complexity, accuracy and cost was measured on four separate axes. And the
+output was converted into a decision a review team of a given size could act on.
+
+\textbf{The deeper result is that the preprocessing mattered more than the algorithm.} Recognising
+that negative values encoded absence, and that absence was itself the signal, produced an eleven
+percent gain for no computational cost. Every modelling decision afterwards --- five algorithms, a
+hyperparameter search, a constrained retrain --- moved the score by comparable or smaller amounts
+at far greater expense. Understanding what the data was saying was worth more than any model
+substitution.
+
+\subsection{Limitations}
+
+\begin{itemize}[leftmargin=1.4em,itemsep=0.35em]
+\item \textbf{The data is generated, not observed.} It is a CTGAN reconstruction of a real bank
+dataset, so the patterns learned are patterns of the generator as much as of the underlying market.
+\item \textbf{Six million rows are not six million applications.} The files are variants of one
+base, so the row count overstates the number of independent observations.
+\item \textbf{Modelling used a one-million-row sample.} Loading, cleaning and the read benchmark
+used all six million; the models did not.
+\item \textbf{CPU figures are extrapolated.} They are scaled from smaller measurements rather than
+measured end to end, though the scaling is conservative.
+\item \textbf{Fairness was not measured.} The protected attributes are present in the data and were
+not analysed. This is a gap, not an omission by design.
+\end{itemize}
+
+\subsection{Ethical and Practical Considerations}
+
+The two errors this model can make are not symmetric, and neither are their subjects. A false
+negative costs the bank money. A false positive costs a legitimate applicant --- a person seeking a
+bank account --- a delay, an investigation, and the experience of being treated as a suspect by an
+automated system they cannot see or appeal.
+
+At the five percent operating point the model flags 9,824 legitimate applicants for every 1,361
+genuine fraud cases it catches. Roughly seven out of eight people it accuses are innocent. That
+ratio is defensible only if what follows a flag is a human review rather than an automatic
+rejection, and this report recommends the model exclusively as a queue-ordering tool for that
+purpose.
+
+The dataset carries age, employment status and income --- attributes on which discrimination in
+credit decisions is both unlawful and easy to produce accidentally. That analysis was not performed
+here, and until it is, the model should be understood as a research artefact rather than a
+deployable system.
+
+Finally, the model answers ``does this application resemble ones later confirmed as fraudulent''.
+It does not answer ``is this person a fraudster''. Any interface built on it must carry that
+distinction visibly, because a system that appears authoritative is more dangerous than one that
+shows its uncertainty.
+
+%% ---------------- 13 ----------------
+\section{References}
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=0.35em]
+\item Jesus, S., Pombal, J., Alves, D., Cruz, A., Saleiro, P., Ribeiro, R. P., Gama, J., \&
+Bizarro, P. (2022). Turning the Tables: Biased, Imbalanced, Dynamic Tabular Datasets for ML
+Evaluation. \textit{Advances in Neural Information Processing Systems}, 35.
+\item Bank Account Fraud Dataset Suite (NeurIPS 2022). Kaggle. Retrieved from
+\url{https://www.kaggle.com/datasets/sgpjesus/bank-account-fraud-dataset-neurips-2022} on
+13/08/2026.
+\item Chen, T., \& Guestrin, C. (2016). XGBoost: A Scalable Tree Boosting System.
+\textit{Proceedings of the 22nd ACM SIGKDD International Conference on Knowledge Discovery and Data
+Mining}, 785--794.
+\item RAPIDS Development Team. RAPIDS: GPU-Accelerated Data Science (cuDF, cuML). Documentation.
+\url{https://rapids.ai}
+\item Pedregosa, F., et al. (2011). Scikit-learn: Machine Learning in Python. \textit{Journal of
+Machine Learning Research}, 12, 2825--2830.
+\item Saito, T., \& Rehmsmeier, M. (2015). The Precision-Recall Plot Is More Informative than the
+ROC Plot When Evaluating Binary Classifiers on Imbalanced Datasets. \textit{PLOS ONE}, 10(3).
+\item Okuda, T., et al. NVIDIA Management Library (NVML). Documentation.
+\url{https://developer.nvidia.com/nvidia-management-library-nvml}
+\item Harris, C. R., et al. (2020). Array Programming with NumPy. \textit{Nature}, 585, 357--362.
+\end{enumerate}
+
+\end{document}
